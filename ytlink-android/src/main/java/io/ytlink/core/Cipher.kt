@@ -20,7 +20,7 @@ internal class Cipher(
     suspend fun decipherFormats(
         formats: List<MutableFormat>,
         playerJsUrl: String
-    ): List<MutableFormat> {
+    ): List<Stream> {
         if (formats.isEmpty()) return emptyList()
         val needsN = mutableListOf<Pair<Int, String>>() // index to n
         val needsSig = mutableListOf<Triple<Int, String, String>>() // index, s, sp
