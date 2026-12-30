@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html><head>
+<meta charset="utf-8">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>ytlink pot</title>
+<script>
+/**
+ * ytlink PoToken minter (WebView / real browser env).
+ * Based on BgUtils (MIT, LuanRT/BgUtils) protocol, adapted to run as a single inline script.
+ *
+ * Host calls: window.YtlinkPoToken.mint(JSON.stringify({contentBinding, visitorData, requestKey}))
+ * Returns JSON via promise resolution (evaluateJavascript return) and also via bridge if present.
+ */
+(function(){
+  'use strict';
+
+  const REQUEST_KEY = 'O43z0dpjhgX20SCx4KAo';
+  const API_KEY = 'AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw';
+  const USER_AGENT = navigator.userAgent || 'Mozilla/5.0';
+  const YT_API = 'https://www.youtube.com/youtubei/v1';
+
+  function b64ToU8(b64) {
+    const s = b64.replace(/-/g,'+').replace(/_/g,'/');
+    const pad = s.length % 4 ? '='.repeat(4 - (s.length % 4)) : '';
+    const bin = atob(s + pad);
+    const out = new Uint8Array(bin.length);
+    for (let i=0;i<bin.length;i++) out[i]=bin.charCodeAt(i);
+    return out;
+  }
+  function u8ToB64(bytes) {
+    let bin = '';
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    for (let i=0;i<u8.length;i++) bin += String.fromCharCode(u8[i]);
+    return btoa(bin);
+  }
+  function u8ToB64Url(bytes) {
+    return u8ToB64(bytes).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+  }
+  function descramble(scrambled) {
+    const buf = b64ToU8(scrambled);
+    let out = '';
+    for (let i=0;i<buf.length;i++) out += String.fromCharCode(buf[i] + 97);
+    return out;
+  }
+  function buildURL(endpoint, useYouTubeApi) {
+    return (useYouTubeApi ? 'https://www.youtube.com/api/jnn/v1' : 'https://jnn-pa.googleapis.com/$rpc/google.internal.waa.v1.Waa') + '/' + endpoint;
+  }
+
+  async function postJson(url, body, headers) {
+    const r = await fetch(url, { method:'POST', headers: headers||{}, body: JSON.stringify(body), credentials:'omit' });
+    const t = await r.text();
+    if (!r.ok) throw new Error('HTTP '+r.status+' '+t.slice(0,400));
+    try { return JSON.parse(t); } catch(e) { return t; }
+  }
+  async function getText(url) {
+    const r = await fetch(url, { credentials:'omit' });
+    if (!r.ok) throw new Error('HTTP '+r.status+' for '+url);
+    return await r.text();
+  }
+
+  // --- Challenge parsing (BgUtils-style) ---
+  function parseChallengeData(rawData) {
+    // rawData may be the Create response: [ [identifier, scriptOrObj, null, [hash, url?], ...], ... ]
+    // or an att/get response object with bgChallenge etc.
+    if (rawData && typeof rawData === 'object' && !Array.isArray(rawData)) {
+      // att/get style
+      return {
+        messageId: rawData.challenge || rawData.bgChallenge || null,
+        interpreterJavascript: rawData.interpreterJavascript || null,
+        interpreterHash: rawData.interpreterHash || null,
+        interpreterUrl: (rawData.interpreterUrl && (rawData.interpreterUrl.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue || rawData.interpreterUrl)) || null,
+        globalName: rawData.globalName || null,
+        program: rawData.bgChallenge || rawData.challenge || null,
+        raw: rawData
+      };
+    }
+    let challenge = null, interpreterHash = null, interpreterUrl = null;
+    if (Array.isArray(rawData) && rawData.length) {
+      const item = rawData[0];
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        challenge = item;
+      } else if (Array.isArray(item)) {
+        challenge = { messageId: item[0] };
+        const m = item[1];
+        if (typeof m === 'string') challenge.interpreterJavascript = m;
+        else if (Array.isArray(m) && typeof m[0] === 'string') { challenge.interpreterJavascript = m[0]; }
+        else if (m && typeof m === 'object') {
+          if (m.privateDoNotAccessOrElseSafeScriptWrappedValue) {
+            challenge.interpreterJavascript = m.privateDoNotAccessOrElseSafeScriptWrappedValue;
+            if (Array.isArray(m.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue)) {
+              challenge.interpreterHash = m.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue[0];
+              challenge.interpreterUrl = m.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue[1];
+            }
+          } else {
+            challenge.interpreterHash = m[0];
+            challenge.interpreterUrl = m[1];
+          }
+        }
+        if (Array.isArray(item[3])) {
+          interpreterHash = item[3][0] || interpreterHash;
+          interpreterUrl = item[3][1] || interpreterUrl;
+        }
+      }
+    }
+    // Some Create responses put hash at rawData[1]
+    if (Array.isArray(rawData) && rawData.length > 1 && Array.isArray(rawData[1]) && !interpreterHash) {
+      interpreterHash = rawData[1][0] || null;
+    }
+    return {
+      messageId: challenge?.messageId || null,
+      interpreterJavascript: challenge?.interpreterJavascript || challenge?.interpreterSafeScript || null,
+      interpreterHash: interpreterHash || challenge?.interpreterHash || null,
+      interpreterUrl: interpreterUrl || challenge?.interpreterUrl || null,
+      globalName: challenge?.globalName || null,
+      program: challenge?.program || challenge?.bgChallenge || challenge?.challenge || null,
+      raw: rawData
+    };
+  }
+
+  async function fetchChallenge(cfg) {
+    // Prefer the WEB att/get challenge (same as BgUtils) - gives bgChallenge + interpreterUrl.
+    // This does NOT require EVENT_ID (that binding applies to the attestation *usage* context per PR44;
+    // the safest 2026 path is to use the challenge returned by att/get and mint with the matching context).
+    const ctx = { client: { clientName: 'WEB', clientVersion: '2.20260310.01.00', hl:'en', gl:'US' } };
+    if (cfg.visitorData) ctx.client.visitorData = cfg.visitorData;
+    const body = { engagementType: 'ENGAGEMENT_TYPE_UNBOUND', context: ctx };
+    const headers = {
+      'Content-Type': 'application/json',
+      'User-Agent': USER_AGENT,
+      'X-Youtube-Client-Name': '1',
+      'X-Youtube-Client-Version': '2.20260310.01.00'
+    };
+    const att = await postJson(YT_API + '/att/get?prettyPrint=false&key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8', body, headers);
+    return att;
+  }
+
+  async function fetchChallengeCreate(cfg) {
+    // Fallback: jnn Create
+    const url = buildURL('Create', cfg.useYouTubeApi !== false);
+    const payload = [cfg.requestKey || REQUEST_KEY];
+    if (cfg.interpreterHash) payload.push(cfg.interpreterHash);
+    return await postJson(url, payload, {
+      'Content-Type': 'application/json+protobuf',
+      'X-Goog-Api-Key': API_KEY,
+      'X-User-Agent': 'grpc-web-javascript/0.1',
+      'User-Agent': USER_AGENT
+    });
+  }
+
+  function loadInlineScript(js) {
+    // indirect eval in global scope
+    (0, eval)(js);
+  }
+
+  async function ensureVm(challenge, cfg) {
+    let globalName = challenge.globalName || cfg.globalName || null;
+    let interpreterUrl = challenge.interpreterUrl || null;
+    let interpreterJs = challenge.interpreterJavascript || null;
+
+    // interpreterUrl may be wrapped
+    if (interpreterUrl && typeof interpreterUrl === 'object') {
+      interpreterUrl = interpreterUrl.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue || null;
+    }
+    if (typeof interpreterUrl === 'string') {
+      if (interpreterUrl.indexOf('//') === 0) interpreterUrl = 'https:' + interpreterUrl;
+      if (interpreterUrl.indexOf('/') === 0) interpreterUrl = 'https://www.youtube.com' + interpreterUrl;
+    }
+
+    const hasVm = () => globalName && window[globalName] && typeof window[globalName].a === 'function';
+    if (!hasVm()) {
+      if (interpreterJs) {
+        loadInlineScript(interpreterJs);
+      } else if (interpreterUrl) {
+        const js = await getText(interpreterUrl);
+        loadInlineScript(js);
+      } else {
+        // no interpreter provided; try Create which may include it
+        throw new Error('No interpreter JS/URL available');
+      }
+    }
+
+    // give VM a moment to register
+    for (let i=0;i<20 && !hasVm();i++) {
+      await new Promise(r => setTimeout(r, 50));
+      if (!globalName) {
+        for (const k of Object.keys(window)) {
+          try { if (window[k] && typeof window[k].a === 'function') { globalName = k; break; } } catch(e) {}
+        }
+      }
+    }
+    if (!hasVm()) throw new Error('BotGuard VM not found (globalName=' + globalName + ')');
+    return { vm: window[globalName], globalName };
+  }
+
+  async function snapshot(vm, program, cfg) {
+    const webPoSignalOutput = [];
+    const timeout = cfg.timeoutMs || 30000;
+    return await new Promise((resolve, reject) => {
+      let done = false;
+      const to = setTimeout(() => { if (!done) { done = true; reject(new Error('BotGuard VM timeout')); } }, timeout);
+      const ok = (v) => { if (!done) { done = true; clearTimeout(to); resolve({ botguardResponse: v, webPoSignalOutput }); } };
+      const bad = (e) => { if (!done) { done = true; clearTimeout(to); reject(e instanceof Error ? e : new Error(String(e))); } };
+
+      try {
+        // BgUtils flow:
+        // vm.a(program, vmSetupCallback, true, userInteractionElement, vmTelemetryCallback,
+        //       [[],[]], undefined, false, loggerFunctions)
+        // vmSetupCallback(asyncSnapshotFunction, shutdownFunction, passEventFunction, checkCameraFunction)
+        // asyncSnapshotFunction(responseCallback, [contentBinding, signedTimestamp, webPoSignalOutput, skipPrivacyBuffer])
+        const vmSetupCallback = (asyncSnapshotFunction, shutdownFunction, passEventFunction, checkCameraFunction) => {
+          try {
+            if (typeof asyncSnapshotFunction !== 'function') {
+              bad(new Error('asyncSnapshotFunction not provided')); return;
+            }
+            asyncSnapshotFunction((response) => { ok(response); }, [
+              cfg.contentBinding,
+              cfg.signedTimestamp,
+              webPoSignalOutput,
+              cfg.skipPrivacyBuffer
+            ]);
+          } catch(e) { bad(e); }
+        };
+
+        const noop = () => {};
+        const loggerFunctions = [noop, noop, noop, noop, noop];
+        const vmTelemetryCallback = noop;
+
+        const syncResult = vm.a(
+          program,
+          vmSetupCallback,
+          true,
+          cfg.userInteractionElement,
+          vmTelemetryCallback,
+          [ [], [] ],
+          undefined,
+          false,
+          loggerFunctions
+        );
+
+        // Some VM versions may return sync snapshot function as result[0]
+        // but we rely on async callback above.
+        if (syncResult && typeof syncResult.then === 'function') {
+          // ignore promise
+        }
+      } catch(e) { bad(e); }
+    });
+  }
+
+  function encodeBotguardResponse(resp) {
+    if (typeof resp === 'string') {
+      // may already be base64
+      try { b64ToU8(resp); return resp.replace(/\+/g,'-').replace(/\//g,'_'); } catch(e) { /* not base64 */ }
+      // treat as raw string
+      const bytes = new TextEncoder().encode(resp);
+      return u8ToB64(bytes);
+    }
+    if (resp instanceof Uint8Array) return u8ToB64(resp);
+    if (resp instanceof ArrayBuffer) return u8ToB64(new Uint8Array(resp));
+    if (Array.isArray(resp)) return u8ToB64(new Uint8Array(resp));
+    if (resp && typeof resp === 'object') {
+      // maybe {webSafeResponse: ...} or byte map
+      if (typeof resp.webSafeResponse === 'string') return resp.webSafeResponse;
+      try {
+        const vals = Object.keys(resp).sort((a,b)=>Number(a)-Number(b)).map(k => resp[k]);
+        if (vals.length && vals.every(v => typeof v === 'number')) return u8ToB64(new Uint8Array(vals));
+      } catch(e) {}
+    }
+    throw new Error('Cannot encode botguard response: ' + typeof resp);
+  }
+
+  async function generateIT(cfg, botguardResponse, interpreterHash) {
+    const url = buildURL('GenerateIT', cfg.useYouTubeApi !== false);
+    const body = [cfg.requestKey || REQUEST_KEY, botguardResponse];
+    const headers = {
+      'Content-Type': 'application/json+protobuf',
+      'X-Goog-Api-Key': API_KEY,
+      'X-User-Agent': 'grpc-web-javascript/0.1',
+      'User-Agent': USER_AGENT
+    };
+    const resp = await postJson(url, body, headers);
+    if (!Array.isArray(resp) || !resp.length) throw new Error('Bad GenerateIT response');
+    return {
+      integrityToken: resp[0],
+      estimatedTtlSecs: resp[1] || 43200,
+      mintRefreshThreshold: resp[2],
+      websafeFallbackToken: resp[3]
+    };
+  }
+
+  async function mintPoToken(integrityToken, webPoSignalOutput, contentBinding) {
+    if (!webPoSignalOutput || !webPoSignalOutput.length) throw new Error('webPoSignalOutput empty');
+    const getMinter = webPoSignalOutput[0];
+    if (typeof getMinter !== 'function') throw new Error('webPoSignalOutput[0] is not a function (got ' + typeof getMinter + ')');
+    const mintCallback = await getMinter(b64ToU8(integrityToken));
+    if (typeof mintCallback !== 'function') throw new Error('mintCallback is not a function');
+    const result = await mintCallback(new TextEncoder().encode(String(contentBinding)));
+    // result may be Uint8Array or base64
+    if (typeof result === 'string') return result.replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+    if (result instanceof Uint8Array) return u8ToB64Url(result);
+    if (Array.isArray(result)) return u8ToB64Url(new Uint8Array(result));
+    if (result && typeof result === 'object') {
+      const vals = Object.keys(result).sort((a,b)=>Number(a)-Number(b)).map(k=>result[k]);
+      if (vals.length && vals.every(v=>typeof v==='number')) return u8ToB64Url(new Uint8Array(vals));
+    }
+    throw new Error('Unexpected mint result type: ' + typeof result);
+  }
+
+  async function mint(cfg) {
+    cfg = cfg || {};
+    const contentBinding = String(cfg.contentBinding || cfg.videoId || cfg.visitorData || '');
+    if (!contentBinding) throw new Error('contentBinding (videoId or visitorData) required');
+    cfg.contentBinding = contentBinding;
+    cfg.requestKey = cfg.requestKey || REQUEST_KEY;
+
+    // 1. fetch challenge
+    let raw = cfg.challenge || null;
+    if (!raw) {
+      try {
+        raw = await fetchChallenge(cfg);
+      } catch (e) {
+        // fallback to Create
+        raw = await fetchChallengeCreate(cfg);
+      }
+    }
+
+    // 2. parse
+    let challenge = parseChallengeData(raw);
+    // att/get returns object with bgChallenge as scrambled string
+    let program = challenge.program || challenge.messageId || null;
+    if (!program && raw && typeof raw === 'object') {
+      // common att/get: { bgChallenge: "<base64>", interpreterUrl: {...}, interpreterHash: "..." }
+      program = raw.bgChallenge || raw.challenge || null;
+      if (!challenge.interpreterUrl && raw.interpreterUrl) challenge.interpreterUrl = raw.interpreterUrl;
+      if (!challenge.interpreterHash && raw.interpreterHash) challenge.interpreterHash = raw.interpreterHash;
+      if (!challenge.globalName && raw.globalName) challenge.globalName = raw.globalName;
+      if (!challenge.interpreterJavascript && raw.interpreterJavascript) challenge.interpreterJavascript = raw.interpreterJavascript;
+    }
+    if (!program) throw new Error('No BotGuard program found in challenge');
+    // descramble when it looks like the base64 +97 scrambled form (att/get / ytAtN)
+    if (cfg.descramble !== false) {
+      try {
+        const dec = descramble(String(program));
+        // sanity: descrambled should look like JS-ish / not-empty
+        if (dec && dec.length > 20) program = dec;
+      } catch (e) { /* keep original */ }
+    }
+
+    // 3. load VM
+    const { vm } = await ensureVm(challenge, cfg);
+
+    // 4. snapshot
+    const { botguardResponse, webPoSignalOutput } = await snapshot(vm, program, cfg);
+    const botguardB64 = encodeBotguardResponse(botguardResponse);
+
+    // 5. integrity token
+    const it = await generateIT(cfg, botguardB64, challenge.interpreterHash);
+
+    // 6. mint
+    const poToken = await mintPoToken(it.integrityToken, webPoSignalOutput, contentBinding);
+
+    return {
+      poToken: poToken,
+      visitorData: cfg.visitorData || null,
+      integrityTokenTtlSecs: it.estimatedTtlSecs,
+      contentBinding: contentBinding
+    };
+  }
+
+  window.YtlinkPoToken = {
+    mint: async function(cfgJson) {
+      let cfg;
+      try { cfg = typeof cfgJson === 'string' ? JSON.parse(cfgJson) : (cfgJson||{}); } catch(e) { cfg = {}; }
+      try {
+        const res = await mint(cfg);
+        const out = JSON.stringify({ ok: true, result: res });
+        try { if (window.YtlinkPoTokenBridge && window.YtlinkPoTokenBridge.onResult) window.YtlinkPoTokenBridge.onResult(out); } catch(e){}
+        return out;
+      } catch (err) {
+        const msg = (err && err.stack) ? String(err.stack) : String(err);
+        const out = JSON.stringify({ ok: false, error: msg });
+        try { if (window.YtlinkPoTokenBridge && window.YtlinkPoTokenBridge.onError) window.YtlinkPoTokenBridge.onError(out); } catch(e){}
+        return out;
+      }
+    }
+  };
+})();
+</script>
+</head>
+<body>ytlink po token minter</body>
+</html>
